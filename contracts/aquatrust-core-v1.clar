@@ -87,6 +87,7 @@
 (define-public (set-reporter-status (reporter-principal principal) (is-active bool))
   (begin
     (asserts! (is-owner) ERR_NOT_AUTHORIZED)
+    (asserts! (not (is-eq reporter-principal CONTRACT_OWNER)) ERR_NOT_AUTHORIZED) ;; Prevent owner from deactivating themselves
     (let ((reporter (unwrap! (map-get? authorized-reporters reporter-principal) ERR_REPORTER_NOT_FOUND)))
       (map-set authorized-reporters reporter-principal (merge reporter { is-active: is-active }))
       (print { event: "set-reporter-status", principal: reporter-principal, status: is-active })
@@ -120,6 +121,7 @@
     (asserts! (var-get contract-active) ERR_CONTRACT_INACTIVE)
     (asserts! (is-authorized-reporter) ERR_NOT_AUTHORIZED)
     (asserts! (validate-GPS-location location-gps) ERR_EMPTY_STRING)
+    (asserts! (<= (len notes) u256) ERR_INVALID_PARAMETER_RANGE) ;; Validate notes length
 
     ;; Basic validation for realistic sensor readings
     (asserts! (and (>= ph u0) (<= ph u1400)) ERR_INVALID_PARAMETER_RANGE) ;; 0.00 to 14.00
@@ -129,7 +131,8 @@
 
     (let ((current-report-id (var-get report-id-counter))
           (new-report-id (+ current-report-id u1))
-          (current-time (get-current-timestamp)))
+          (current-time (get-current-timestamp))
+          (validated-notes (default-to u"" (as-max-len? notes u256)))) ;; Ensure notes don't exceed limit
 
       ;; Create new report
       (map-set reports new-report-id {
@@ -139,7 +142,7 @@
         turbidity-ntu: turbidity-ntu,
         chlorine-ppm: chlorine-ppm,
         lead-ppb: lead-ppb,
-        notes: notes
+        notes: validated-notes
       })
 
       ;; Add report ID to the location's list
