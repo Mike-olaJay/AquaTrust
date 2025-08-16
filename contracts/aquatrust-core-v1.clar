@@ -36,8 +36,8 @@
   notes: (string-utf8 256)
 })
 
-;; Map location hash to a list of report IDs
-(define-map location-reports (buff 32) (list 200 uint))
+;; Map location string to a list of report IDs
+(define-map location-reports (string-ascii 64) (list 200 uint))
 
 ;; --- Variables ---
 (define-data-var report-id-counter uint u0)
@@ -59,12 +59,9 @@
   )
 )
 
-;; Helper function to create a consistent hash from a GPS string
-(define-private (get-GPS-location-hash (location-gps (string-ascii 64)))
-  (if (> (len location-gps) u0)
-    (ok (keccak256 (unwrap-panic (as-max-len? (unwrap-panic (to-utf8 location-gps)) u64))))
-    ERR_EMPTY_STRING
-  )
+;; Helper function to validate GPS location string format
+(define-private (validate-GPS-location (location-gps (string-ascii 64)))
+  (> (len location-gps) u0)
 )
 
 ;; Get current timestamp (using block height as a proxy)
@@ -122,7 +119,7 @@
   (begin
     (asserts! (var-get contract-active) ERR_CONTRACT_INACTIVE)
     (asserts! (is-authorized-reporter) ERR_NOT_AUTHORIZED)
-    (asserts! (> (len location-gps) u0) ERR_EMPTY_STRING)
+    (asserts! (validate-GPS-location location-gps) ERR_EMPTY_STRING)
 
     ;; Basic validation for realistic sensor readings
     (asserts! (and (>= ph u0) (<= ph u1400)) ERR_INVALID_PARAMETER_RANGE) ;; 0.00 to 14.00
@@ -132,7 +129,6 @@
 
     (let ((current-report-id (var-get report-id-counter))
           (new-report-id (+ current-report-id u1))
-          (location-hash (unwrap! (get-GPS-location-hash location-gps) ERR_GPS_HASH_FAILED))
           (current-time (get-current-timestamp)))
 
       ;; Create new report
@@ -147,8 +143,8 @@
       })
 
       ;; Add report ID to the location's list
-      (let ((existing-reports (default-to (list) (map-get? location-reports location-hash))))
-        (map-set location-reports location-hash 
+      (let ((existing-reports (default-to (list) (map-get? location-reports location-gps))))
+        (map-set location-reports location-gps 
           (unwrap! (as-max-len? (append existing-reports new-report-id) u200) ERR_LIST_OVERFLOW))
       )
 
@@ -174,11 +170,9 @@
 
 ;; Get the list of report IDs for a given GPS location
 (define-read-only (get-reports-for-location (location-gps (string-ascii 64)))
-  (let ((location-hash-result (get-GPS-location-hash location-gps)))
-    (match location-hash-result
-      location-hash (ok (map-get? location-reports location-hash))
-      error-value (err error-value)
-    )
+  (if (validate-GPS-location location-gps)
+    (ok (map-get? location-reports location-gps))
+    ERR_EMPTY_STRING
   )
 )
 
