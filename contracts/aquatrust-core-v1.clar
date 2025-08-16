@@ -62,7 +62,7 @@
 ;; Helper function to create a consistent hash from a GPS string
 (define-private (get-GPS-location-hash (location-gps (string-ascii 64)))
   (if (> (len location-gps) u0)
-    (ok (sha256 (unwrap-panic (to-consensus-buff? location-gps))))
+    (ok (keccak256 (unwrap-panic (as-max-len? (unwrap-panic (to-utf8 location-gps)) u64))))
     ERR_EMPTY_STRING
   )
 )
