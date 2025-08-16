@@ -2,7 +2,7 @@
 ;; This contract provides a decentralized and tamper-proof ledger for water quality reports.
 ;; Only authorized entities can submit data, ensuring the integrity of the information.
 ;; The public can freely access and verify these reports.
-;; version 1.0.0
+;; version 1.0.1
 
 ;; --- Constants and Errors ---
 (define-constant CONTRACT_OWNER tx-sender)
@@ -13,6 +13,9 @@
 (define-constant ERR_LOCATION_NOT_FOUND (err u104))
 (define-constant ERR_REPORT_NOT_FOUND (err u105))
 (define-constant ERR_EMPTY_STRING (err u106))
+(define-constant ERR_CONTRACT_INACTIVE (err u200))
+(define-constant ERR_LIST_OVERFLOW (err u300))
+(define-constant ERR_GPS_HASH_FAILED (err u500))
 
 ;; --- Data Storage ---
 
@@ -22,8 +25,8 @@
   is-active: bool
 })
 
-;; A single water quality report structure
-(define-tuple report-data {
+;; Map report ID to the actual report data
+(define-map reports uint {
   reporter: principal,
   timestamp: uint,
   ph: uint,          ;; e.g., 740 for pH 7.40
@@ -35,9 +38,6 @@
 
 ;; Map location hash to a list of report IDs
 (define-map location-reports (buff 32) (list 200 uint))
-
-;; Map report ID to the actual report data
-(define-map reports uint report-data)
 
 ;; --- Variables ---
 (define-data-var report-id-counter uint u0)
@@ -59,15 +59,29 @@
   )
 )
 
+;; Helper function to create a consistent hash from a GPS string
+(define-private (get-GPS-location-hash (location-gps (string-ascii 64)))
+  (if (> (len location-gps) u0)
+    (ok (sha256 location-gps))
+    ERR_EMPTY_STRING
+  )
+)
+
+;; Get current timestamp (using block height as a proxy)
+(define-private (get-current-timestamp)
+  block-height
+)
+
 ;; --- Public Admin Functions ---
 
 ;; Add a new authorized reporter
 (define-public (add-reporter (reporter-principal principal) (name (string-ascii 64)))
   (begin
     (asserts! (is-owner) ERR_NOT_AUTHORIZED)
+    (asserts! (> (len name) u0) ERR_EMPTY_STRING)
     (asserts! (is-none (map-get? authorized-reporters reporter-principal)) ERR_REPORTER_ALREADY_EXISTS)
     (map-set authorized-reporters reporter-principal { name: name, is-active: true })
-    (print { event: "add-reporter", principal: reporter-principal })
+    (print { event: "add-reporter", principal: reporter-principal, name: name })
     (ok true)
   )
 )
@@ -84,6 +98,16 @@
   )
 )
 
+;; Toggle contract active status (emergency function)
+(define-public (set-contract-status (active bool))
+  (begin
+    (asserts! (is-owner) ERR_NOT_AUTHORIZED)
+    (var-set contract-active active)
+    (print { event: "contract-status-changed", active: active })
+    (ok true)
+  )
+)
+
 ;; --- Public User Functions ---
 
 ;; Submit a new water quality report
@@ -96,18 +120,20 @@
     (notes (string-utf8 256))
   )
   (begin
-    (asserts! (var-get contract-active) (err u200)) ;; contract inactive
+    (asserts! (var-get contract-active) ERR_CONTRACT_INACTIVE)
     (asserts! (is-authorized-reporter) ERR_NOT_AUTHORIZED)
+    (asserts! (> (len location-gps) u0) ERR_EMPTY_STRING)
 
     ;; Basic validation for realistic sensor readings
     (asserts! (and (>= ph u0) (<= ph u1400)) ERR_INVALID_PARAMETER_RANGE) ;; 0.00 to 14.00
     (asserts! (and (>= turbidity-ntu u0) (<= turbidity-ntu u1000)) ERR_INVALID_PARAMETER_RANGE) ;; 0 to 1000 NTU
-    (asserts! (is-ok (to-int (get-GPS-location-hash location-gps))) (err u500))
+    (asserts! (and (>= chlorine-ppm u0) (<= chlorine-ppm u100)) ERR_INVALID_PARAMETER_RANGE) ;; 0 to 10.0 ppm
+    (asserts! (and (>= lead-ppb u0) (<= lead-ppb u1000)) ERR_INVALID_PARAMETER_RANGE) ;; 0 to 1000 ppb
 
     (let ((current-report-id (var-get report-id-counter))
           (new-report-id (+ current-report-id u1))
-          (location-hash (unwrap-panic (get-GPS-location-hash location-gps)))
-          (current-time (get-timestamp)))
+          (location-hash (unwrap! (get-GPS-location-hash location-gps) ERR_GPS_HASH_FAILED))
+          (current-time (get-current-timestamp)))
 
       ;; Create new report
       (map-set reports new-report-id {
@@ -122,11 +148,18 @@
 
       ;; Add report ID to the location's list
       (let ((existing-reports (default-to (list) (map-get? location-reports location-hash))))
-        (map-set location-reports location-hash (unwrap! (as-max-len? (append existing-reports new-report-id) u200) (err u300)))
+        (map-set location-reports location-hash 
+          (unwrap! (as-max-len? (append existing-reports new-report-id) u200) ERR_LIST_OVERFLOW))
       )
 
       (var-set report-id-counter new-report-id)
-      (print { event: "submit-report", reporter: tx-sender, report-id: new-report-id, location: location-gps })
+      (print { 
+        event: "submit-report", 
+        reporter: tx-sender, 
+        report-id: new-report-id, 
+        location: location-gps,
+        timestamp: current-time
+      })
       (ok new-report-id)
     )
   )
@@ -141,9 +174,12 @@
 
 ;; Get the list of report IDs for a given GPS location
 (define-read-only (get-reports-for-location (location-gps (string-ascii 64)))
-    (let ((location-hash (unwrap! (get-GPS-location-hash location-gps) ERR_LOCATION_NOT_FOUND)))
-        (ok (map-get? location-reports location-hash))
+  (let ((location-hash-result (get-GPS-location-hash location-gps)))
+    (match location-hash-result
+      location-hash (ok (map-get? location-reports location-hash))
+      error-value (err error-value)
     )
+  )
 )
 
 ;; Get details for an authorized reporter
@@ -151,22 +187,25 @@
   (map-get? authorized-reporters reporter-principal)
 )
 
+;; Get total number of reports submitted
 (define-read-only (get-total-report-count)
-    (ok (var-get report-id-counter))
+  (ok (var-get report-id-counter))
 )
 
-;; Helper function to create a consistent hash from a GPS string
-(define-read-only (get-GPS-location-hash (location-gps (string-ascii 64)))
-    (if (> (len location-gps) u0)
-        (ok (sha256 location-gps))
-        (err ERR_EMPTY_STRING)
-    )
+;; Get contract status
+(define-read-only (get-contract-status)
+  (ok (var-get contract-active))
 )
 
-;; Read-only helper to get a more readable timestamp
-(define-read-only (get-timestamp)
-  ;; This function is a placeholder. In a real application, you might use
-  ;; an oracle to get a reliable timestamp or rely on a block property if available.
-  ;; For this example, we'll use a simple counter tied to transactions.
-  (var-get report-id-counter)
+;; Check if a principal is an authorized and active reporter
+(define-read-only (check-reporter-authorization (reporter-principal principal))
+  (match (map-get? authorized-reporters reporter-principal)
+    reporter (ok (get is-active reporter))
+    (ok false)
+  )
+)
+
+;; Get multiple reports by their IDs (up to 10 reports)
+(define-read-only (get-reports-batch (report-ids (list 10 uint)))
+  (ok (map get-report-by-id report-ids))
 )
